@@ -5,6 +5,11 @@ terraform {
       source  = "hashicorp/aws"
       version = ">= 5.95"
     }
+    helm = {
+      source  = "hashicorp/helm"
+      # Use an object-style kubernetes config (no nested block)
+      version = "~> 3.0.2"
+    }
   }
 }
 
@@ -33,7 +38,7 @@ module "vpc" {
   name = "${var.cluster_name}-vpc"
   cidr = "10.0.0.0/16"
 
-  azs             = slice(data.aws_availability_zones.available.names, 0, 2) #pick 2 from the list
+  azs             = slice(data.aws_availability_zones.available.names, 0, 2)
   public_subnets  = ["10.0.0.0/19", "10.0.32.0/19"]
   private_subnets = ["10.0.64.0/19", "10.0.96.0/19"]
 
@@ -42,7 +47,7 @@ module "vpc" {
   enable_dns_hostnames = true
   enable_dns_support   = true
 
-  # Tags required for k8s load balancers
+  # Tags helpful for LB discovery (add cluster tag if you plan to use ELB/ALB)
   public_subnet_tags = {
     "kubernetes.io/role/elb" = "1"
   }
@@ -64,14 +69,15 @@ module "eks" {
   vpc_id     = module.vpc.vpc_id
   subnet_ids = module.vpc.private_subnets
 
-  # Core addons
+  cluster_endpoint_public_access  = true
+  cluster_endpoint_private_access = true
+
   cluster_addons = {
-    coredns   = { most_recent = true }
+    coredns    = { most_recent = true }
     kube-proxy = { most_recent = true }
-    vpc-cni   = { most_recent = true }
+    vpc-cni    = { most_recent = true }
   }
 
-  # One on-demand t3.medium managed node
   eks_managed_node_groups = {
     ondemand = {
       ami_type       = "AL2_x86_64"
@@ -86,12 +92,30 @@ module "eks" {
     }
   }
 
-  # Give the caller admin via aws-auth (simple for demos)
+  # Give the caller cluster-admin (for demos)
   enable_cluster_creator_admin_permissions = true
 }
 
+data "aws_eks_cluster" "this" {
+  name       = module.eks.cluster_name
+  depends_on = [module.eks]
+}
+
+data "aws_eks_cluster_auth" "this" {
+  name       = module.eks.cluster_name
+  depends_on = [module.eks]
+}
+
+provider "helm" {
+  kubernetes = {
+    host                   = data.aws_eks_cluster.this.endpoint
+    cluster_ca_certificate = base64decode(data.aws_eks_cluster.this.certificate_authority[0].data)
+    token                  = data.aws_eks_cluster_auth.this.token
+  }
+}
+
 resource "helm_release" "kube_prometheus_stack" {
-  depends_on = [ module.eks ]
+  depends_on       = [module.eks]
   name             = "monitoring"
   namespace        = "monitoring"
   create_namespace = true
@@ -111,7 +135,7 @@ resource "helm_release" "kube_prometheus_stack" {
 }
 
 resource "helm_release" "preview_sweeper" {
-  depends_on = [ helm_release.kube_prometheus_stack ]
+  depends_on       = [helm_release.kube_prometheus_stack]
   name             = "namespace-preview-sweeper"
   repository       = "oci://ghcr.io/seekin4u/helm"
   chart            = "namespace-preview-sweeper"
@@ -122,10 +146,10 @@ resource "helm_release" "preview_sweeper" {
   values = [
     yamlencode({
       replicaCount   = 1
-      serviceMonitor = { enabled = true } #false without monitoring
+      serviceMonitor = { enabled = true }
       leaderElection = { enabled = false }
-      sweepEvery = "1m"
-      ttl        = "2m"
+      sweepEvery     = "1m"
+      ttl            = "2m"
     })
   ]
 }
